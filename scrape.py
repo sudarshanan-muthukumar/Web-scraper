@@ -4,235 +4,259 @@ import re
 import random
 import pandas as pd
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from playwright.async_api import async_playwright
 from groq import Groq
+from dataclasses import dataclass
+from typing import Optional, List, Set
 import html2text
+import os
 
-GROQ_API_KEY = "API_KEY"  
-CONCURRENCY = 5
-client = Groq(api_key=GROQ_API_KEY)
+@dataclass
+class ProductData:
+    url: str
+    name: Optional[str]
+    price: Optional[str]
+    numeric_price: Optional[float]
+    currency: Optional[str]
+    source: str = "unknown"
 
-h2t = html2text.HTML2Text()
-h2t.ignore_links = True
-h2t.ignore_images = False
+class UniversalProductScraper:
+    def __init__(self, groq_api_key: str):
+        self.client = Groq(api_key=groq_api_key)
+        self.results: List[ProductData] = []
+        self.seen_urls: Set[str] = set()
+        self.h2t = html2text.HTML2Text()
+        self.h2t.ignore_links = True
 
-OUTPUT_FILE_XLSX = "universal_products.xlsx"
-results = []
+    async def apply_stealth(self, page):
+        """ALL METHODS INCLUDED - stealth evasion"""
+        await page.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+            Object.defineProperty(navigator, 'languages', {get: () => ['en-US','en']});
+            Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
+        """)
 
-async def apply_stealth(page):
-    await page.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-    await page.add_init_script("Object.defineProperty(navigator, 'languages', {get: () => ['en-US','en']});")
-    await page.add_init_script("Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});")
+    def clean_price(self, price_str: str) -> Optional[float]:
+        if not price_str: return None
+        cleaned = re.sub(r"[^\d.]", "", str(price_str))
+        try:
+            return float(cleaned)
+        except:
+            return None
 
-def clean_price(price_str):
-    if not price_str: return None
-    cleaned = re.sub(r"[^\d.]", "", str(price_str))
-    try:
-        return float(cleaned)
-    except:
+    def extract_schema(self, html: str) -> Optional[ProductData]:
+        soup = BeautifulSoup(html, "html.parser")
+        scripts = soup.find_all("script", {"type": "application/ld+json"})
+        
+        def recursive_find_product(data):
+            if isinstance(data, dict):
+                if data.get("@type") == "Product":
+                    offers = data.get("offers", {})
+                    if isinstance(offers, list): offers = offers[0]
+                    return {
+                        "name": data.get("name"),
+                        "price": offers.get("price"),
+                        "currency": offers.get("priceCurrency", "INR")
+                    }
+                for v in data.values():
+                    result = recursive_find_product(v)
+                    if result: return result
+            elif isinstance(data, list):
+                for item in data:
+                    result = recursive_find_product(item)
+                    if result: return result
+            return None
+        
+        for script in scripts:
+            try:
+                data = json.loads(script.string or "")
+                product = recursive_find_product(data)
+                if product:
+                    return ProductData(
+                        url="", name=product["name"], 
+                        price=str(product["price"]),
+                        numeric_price=self.clean_price(product["price"]),
+                        currency=product["currency"], source="schema"
+                    )
+            except: continue
         return None
 
-def normalize_shopify_price(price):
-    try:
-        price = float(price)
-        if price > 1000: 
-            price = price / 100
-        return price
-    except:
-        return None
-
-def parse_product_schema(product):
-    offers = product.get("offers", {})
-    if isinstance(offers, list):
-        offers = offers[0]
-    return {
-        "is_product": True,
-        "name": product.get("name"),
-        "price": offers.get("price"),
-        "currency": offers.get("priceCurrency")
+    COMMON_PRODUCT_SELECTORS = {
+        "title": ["#productTitle", "h1.a-size-large", ".product-title", "[itemprop='name']"],
+        "price": [".a-price-whole", "#priceblock_ourprice", ".price", "[itemprop='price']"]
     }
 
-def recursive_find_product(data):
-    if isinstance(data, dict):
-        if data.get("@type") == "Product":
-            return parse_product_schema(data)
-        for v in data.values():
-            result = recursive_find_product(v)
-            if result:
-                return result
-    elif isinstance(data, list):
-        for item in data:
-            result = recursive_find_product(item)
-            if result:
-                return result
-    return None
+    async def try_common_selectors(self, page) -> Optional[ProductData]:
+        for title_sel in self.COMMON_PRODUCT_SELECTORS["title"]:
+            try:
+                el = page.locator(title_sel).first
+                if await el.count() > 0:
+                    title = (await el.inner_text()).strip()
+                    if title and len(title) > 5 and "warranty" not in title.lower():
+                        for price_sel in self.COMMON_PRODUCT_SELECTORS["price"]:
+                            price_el = page.locator(price_sel).first
+                            if await price_el.count() > 0:
+                                price = await price_el.inner_text()
+                                return ProductData(
+                                    url=page.url, name=title, price=price.strip(),
+                                    numeric_price=self.clean_price(price),
+                                    currency="INR", source="selectors"
+                                )
+                        return ProductData(url=page.url, name=title, source="title_only")
+            except: continue
+        return None
 
-def extract_schema(html):
-    soup = BeautifulSoup(html, "html.parser")
-    scripts = soup.find_all("script", {"type": "application/ld+json"})
-    for script in scripts:
+    async def llm_fallback(self, html: str, url: str) -> Optional[ProductData]:
         try:
-            data = json.loads(script.string)
-            product = recursive_find_product(data)
-            if product:
-                return product
-        except:
-            continue
-    return None
-
-def html_to_clean_markdown(html):
-    markdown = h2t.handle(html)
-    lines = [line.strip() for line in markdown.split("\n") if len(line.strip()) > 2]
-    return "\n".join(lines[:200])
-
-async def extract_with_llama(markdown_content, retries=3, delay=1):
-    for attempt in range(retries):
-        try:
-            completion = client.chat.completions.create(
+            markdown = self.h2t.handle(html)[:4000]
+            completion = self.client.chat.completions.create(
                 model="llama-3.3-70b-versatile",
-                messages=[
-                    {"role":"system",
-                     "content":"Extract product info from ecommerce pages. Return JSON: is_product (bool), name (string), price (string), currency (string). JSON only."},
-                    {"role":"user", "content": markdown_content[:4000]}
-                ],
-                response_format={"type":"json_object"}
+                messages=[{
+                    "role": "user", "content": f"""Extract MAIN PRODUCT only (ignore warranties).
+                    Return JSON: {{"is_product": true, "name": "Product", "price": "₹XX", "currency": "INR"}}
+                    No main product: {{"is_product": false}}"""
+                }],
+                response_format={"type": "json_object"}
             )
-            return json.loads(completion.choices[0].message.content)
+            data = json.loads(completion.choices[0].message.content)
+            if data.get("is_product"):
+                return ProductData(
+                    url=url, name=data.get("name"), price=data.get("price"),
+                    numeric_price=self.clean_price(data.get("price")),
+                    currency=data.get("currency", "INR"), source="llm"
+                )
         except Exception as e:
-            print(f"LLM attempt {attempt+1} failed:", e)
-            await asyncio.sleep(delay)
-    return None
+            print(f"LLM failed: {e}")
+        return None
 
-def save_to_excel(url, data):
-    results.append({
-        "url": url,
-        "name": data.get("name"),
-        "price": data.get("price"),
-        "numeric_price": clean_price(data.get("price")),
-        "currency": data.get("currency")
-    })
-
-def export_excel():
-    if results:
-        df = pd.DataFrame(results)
-        df.to_excel(OUTPUT_FILE_XLSX, index=False)
-        print(f"✅ Saved {len(results)} products to {OUTPUT_FILE_XLSX}")
-
-def is_shopify_or_woocommerce(url):
-    return any(p in url.lower() for p in ["/product", "/products"])
-
-async def fetch_shopify_json(context, url):
-    page = await context.new_page()
-    try:
-        json_url = url.rstrip("/") + ".js"
-        response = await page.goto(json_url)
-        if response.status == 200:
-            data = await response.json()
-            raw_price = data.get("price") or data.get("variants", [{}])[0].get("price")
-            return {
-                "is_product": True,
-                "name": data.get("title"),
-                "price": normalize_shopify_price(raw_price),
-                "currency": data.get("currency") or "USD"
-            }
-    except Exception as e:
-        print("❌ Shopify JSON fetch failed:", e)
-    finally:
-        await page.close()
-    return None
-
-async def scrape_page(context, url):
-    if is_shopify_or_woocommerce(url):
-        data = await fetch_shopify_json(context, url)
-        if data:
-            print("⚡ Shopify/WooCommerce JSON:", data["name"])
-            save_to_excel(url, data)
-            return
-
-    page = await context.new_page()
-    await apply_stealth(page)
-    try:
-        print("🌐", url)
-        await page.goto(url, wait_until="networkidle", timeout=60000)
-        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await asyncio.sleep(random.uniform(0.5, 2.5))
-
-        html = await page.content()
-        schema_data = extract_schema(html)
-        if schema_data:
-            schema_data["numeric_price"] = clean_price(schema_data.get("price"))
-            print("✅ Schema Product:", schema_data["name"])
-            save_to_excel(url, schema_data)
-            return
-
-        markdown = html_to_clean_markdown(html)
-        data = await extract_with_llama(markdown)
-        if data and data.get("is_product"):
-            data["numeric_price"] = clean_price(data.get("price"))
-            print("✨ LLM Product:", data.get("name"))
-            save_to_excel(url, data)
-        else:
-            print("ℹ️ Not a product page")
-    except Exception as e:
-        print("❌ Error scraping page:", e)
-    finally:
-        await page.close()
-
-async def worker(context, queue):
-    while True:
-        url = await queue.get()
+    async def scrape_single_page(self, page, url: str) -> Optional[ProductData]:
         try:
-            await scrape_page(context, url)
-        except Exception as e:
-            print("Worker error:", e)
-        queue.task_done()
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight/2)")
+            await asyncio.sleep(random.uniform(1, 3))
 
-async def get_product_links(context, category_url, scrolls=3):
-    page = await context.new_page()
-    links = set()
-    try:
-        await page.goto(category_url, wait_until="networkidle", timeout=60000)
-        for _ in range(scrolls):
-            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            await asyncio.sleep(random.uniform(2, 4))
+            result = await self.try_common_selectors(page)
+            if result and result.name: return result
 
             html = await page.content()
-            soup = BeautifulSoup(html, "html.parser")
-            for a in soup.select("a[href]"):
-                href = a.get("href")
-                if any(p in href.lower() for p in ["/product", "/products", "/dp/", "/item"]):
-                    full_url = urljoin(page.url, href)
-                    links.add(full_url)
-        return list(links)
-    finally:
-        await page.close()
+            schema_result = self.extract_schema(html)
+            if schema_result:
+                schema_result.url = url
+                return schema_result
 
-async def run_scraper(category_url, concurrency=CONCURRENCY, scrolls=3):
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled"]
-        )
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-        )
+            return await self.llm_fallback(html, url)
+        except Exception as e:
+            print(f"Error {url}: {e}")
+            return None
 
-        product_urls = await get_product_links(context, category_url, scrolls)
-        print(f"🔗 Found {len(product_urls)} products")
+    async def extract_product_links(self, category_url: str, max_links: int = 150, max_pages: int = 5) -> List[str]:
+        all_links = set()
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            page = await context.new_page()
+            await self.apply_stealth(page)
+            
+            for page_num in range(1, max_pages + 1):
+                if page_num == 1:
+                    current_url = category_url
+                else:
+                    parsed = urlparse(category_url)
+                    query = parsed.query + f"&page={page_num}"
+                    current_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{query}"
+                
+                print(f"📄 Scraping page {page_num}: {current_url}")
+                try:
+                    await page.goto(current_url, wait_until="domcontentloaded", timeout=60000)
+                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    await asyncio.sleep(random.uniform(3, 6))
+                    
+                    html = await page.content()
+                    soup = BeautifulSoup(html, "html.parser")
+                    product_patterns = ["/dp/", "/gp/product/", "ref=sr_1_"]
+                    
+                    for a in soup.find_all("a", href=True):
+                        href = a["href"].lower()
+                        if any(pattern in href for pattern in product_patterns):
+                            full_url = urljoin(current_url, a["href"])
+                            parsed = urlparse(full_url)
+                            clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+                            if len(all_links) < max_links:
+                                all_links.add(clean_url)
+                    
+                    print(f"   → Page {page_num}: {len(all_links)} total links")
+                    if len(all_links) >= max_links: break
+                except Exception as e:
+                    print(f"Page {page_num} failed: {e}")
+                    continue
+            await browser.close()
+        
+        print(f"Total: {len(all_links)} unique product URLs")
+        return list(all_links)
 
-        queue = asyncio.Queue()
-        for url in product_urls:
-            queue.put_nowait(url)
+    async def worker(self, semaphore: asyncio.Semaphore, urls: List[str]):
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+            context = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            
+            for url in urls:
+                async with semaphore:
+                    if url in self.seen_urls: continue
+                    self.seen_urls.add(url)
+                    
+                    page = await context.new_page()
+                    await self.apply_stealth(page)
+                    product = await self.scrape_single_page(page, url)
+                    await page.close()
+                    
+                    if product and product.name:
+                        self.results.append(product)
+                        print(f"{product.source}: {product.name[:50]}... | ₹{product.numeric_price or 'N/A'}")
+                    else:
+                        print(f"{url.split('/')[-1]}")
+            await browser.close()
 
-        workers = [asyncio.create_task(worker(context, queue)) for _ in range(concurrency)]
-        await queue.join()
-        for w in workers:
-            w.cancel()
+    async def scrape_category(self, category_url: str, max_links: int = 150, max_pages: int = 5, max_concurrency: int = 3):
+        print(f"Scraping category: {category_url}")
+        product_urls = await self.extract_product_links(category_url, max_links, max_pages)
+        if not product_urls:
+            print("No product URLs found")
+            return
 
-        await browser.close()
-        export_excel()
+        semaphore = asyncio.Semaphore(max_concurrency)
+        chunk_size = max_concurrency * 2
+        
+        for i in range(0, len(product_urls), chunk_size):
+            chunk = product_urls[i:i+chunk_size]
+            await self.worker(semaphore, chunk)
+            await asyncio.sleep(random.uniform(2, 5))
+
+        await self.save_results()
+        print(f"\nComplete! Saved {len(self.results)} products")
+
+    async def save_results(self):
+        if not self.results: return
+        df = pd.DataFrame([{
+            "url": r.url, "name": r.name, "price_text": r.price,
+            "price_numeric": r.numeric_price, "currency": r.currency, "source": r.source
+        } for r in self.results])
+        filename = f"products_{pd.Timestamp.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+        df.to_excel(filename, index=False)
+        print(f"Saved to {filename}")
+
+async def main():
+    api_key = "API_KEY"
+    if not api_key or api_key == "api_key ":
+        print("Set GROQ_API_KEY environment variable")
+        return
+    
+    scraper = UniversalProductScraper(api_key)
+    category_url = input("Enter category URL: ").strip()
+    if not category_url:
+        category_url = "https://www.amazon.in/s?k=samsung+tv"
+    
+    await scraper.scrape_category(category_url, max_links=150, max_pages=5, max_concurrency=3)
 
 if __name__ == "__main__":
-    category_url = "https://www.amazon.in/s?i=electronics&bbn=976419031&rh=n%3A5903488031"
-    asyncio.run(run_scraper(category_url, concurrency=5, scrolls=3))
+    asyncio.run(main())
