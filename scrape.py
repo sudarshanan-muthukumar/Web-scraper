@@ -28,13 +28,48 @@ class UniversalProductScraper:
         self.seen_urls: Set[str] = set()
         self.h2t = html2text.HTML2Text()
         self.h2t.ignore_links = True
+        self.h2t.body_width = 0
+
+    ROTATING_FINGERPRINTS = [
+        {
+            "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "viewport": {"width": 1366, "height": 768}
+        },
+        {
+            "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "viewport": {"width": 1440, "height": 900}
+        },
+        {
+            "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "viewport": {"width": 1280, "height": 720}
+        }
+    ]
+
+    async def get_random_fingerprint(self):
+        return random.choice(self.ROTATING_FINGERPRINTS)
+
+    async def smart_delay(self):
+        """Human-like delays"""
+        await asyncio.sleep(random.uniform(3, 8))
 
     async def apply_stealth(self, page):
-        """ALL METHODS INCLUDED - stealth evasion"""
         await page.add_init_script("""
+            // Remove webdriver detection
             Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-            Object.defineProperty(navigator, 'languages', {get: () => ['en-US','en']});
-            Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
+            Object.defineProperty(navigator, 'languages', {get: () => ['en-US', 'en']});
+            Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});
+            
+            // Fake Chrome
+            window.chrome = {runtime: {}};
+            
+            // Human mouse movements
+            let lastX = 0, lastY = 0;
+            setInterval(() => {
+                const x = Math.random() * window.innerWidth;
+                const y = Math.random() * window.innerHeight;
+                const event = new MouseEvent('mousemove', {clientX: x, clientY: y});
+                document.dispatchEvent(event);
+            }, 1500);
         """)
 
     def clean_price(self, price_str: str) -> Optional[float]:
@@ -74,7 +109,7 @@ class UniversalProductScraper:
                 product = recursive_find_product(data)
                 if product:
                     return ProductData(
-                        url="", name=product["name"], 
+                        url="", name=product["name"],
                         price=str(product["price"]),
                         numeric_price=self.clean_price(product["price"]),
                         currency=product["currency"], source="schema"
@@ -83,8 +118,15 @@ class UniversalProductScraper:
         return None
 
     COMMON_PRODUCT_SELECTORS = {
-        "title": ["#productTitle", "h1.a-size-large", ".product-title", "[itemprop='name']"],
-        "price": [".a-price-whole", "#priceblock_ourprice", ".price", "[itemprop='price']"]
+        "title": [
+            "#productTitle", "h1.a-size-large", ".BHx2gu", "._1AtVbE",
+            ".product-title", "[itemprop='name']", ".pdp-title",
+            "[data-product-title]", ".product__title"
+        ],
+        "price": [
+            ".a-price-whole", "._30jeq3", "._1YokD2 ._3LWZlK",
+            ".price", "[itemprop='price']", ".product-price"
+        ]
     }
 
     async def try_common_selectors(self, page) -> Optional[ProductData]:
@@ -94,6 +136,7 @@ class UniversalProductScraper:
                 if await el.count() > 0:
                     title = (await el.inner_text()).strip()
                     if title and len(title) > 5 and "warranty" not in title.lower():
+                        print(f"Title: {title[:50]}...")
                         for price_sel in self.COMMON_PRODUCT_SELECTORS["price"]:
                             price_el = page.locator(price_sel).first
                             if await price_el.count() > 0:
@@ -109,26 +152,46 @@ class UniversalProductScraper:
 
     async def llm_fallback(self, html: str, url: str) -> Optional[ProductData]:
         try:
+            if not re.search(r'(₹|\$|price|mrp)', html, re.I):
+                return None
+            
             markdown = self.h2t.handle(html)[:4000]
             completion = self.client.chat.completions.create(
                 model="llama-3.3-70b-versatile",
                 messages=[{
-                    "role": "user", "content": f"""Extract MAIN PRODUCT only (ignore warranties).
-                    Return JSON: {{"is_product": true, "name": "Product", "price": "₹XX", "currency": "INR"}}
-                    No main product: {{"is_product": false}}"""
+                    "role": "user",
+                    "content": f"""Extract MAIN PRODUCT only.
+URL: {url}
+Return ONLY JSON:
+{{"is_product": true, "name": "Product", "price": "₹1234"}}
+No product: {{"is_product": false}}
+HTML: {markdown}"""
                 }],
-                response_format={"type": "json_object"}
+                max_tokens=300,
+                temperature=0.1
             )
-            data = json.loads(completion.choices[0].message.content)
-            if data.get("is_product"):
-                return ProductData(
-                    url=url, name=data.get("name"), price=data.get("price"),
-                    numeric_price=self.clean_price(data.get("price")),
-                    currency=data.get("currency", "INR"), source="llm"
-                )
+            
+            content = completion.choices[0].message.content.strip()
+            json_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', content, re.DOTALL)
+            if json_match:
+                data = json.loads(json_match.group())
+                if (data.get("is_product") and data.get("name") and 
+                    data.get("price") and re.search(r'₹?\d', data["price"])):
+                    return ProductData(
+                        url=url, name=data["name"].strip(),
+                        price=data["price"].strip(),
+                        numeric_price=self.clean_price(data["price"]),
+                        currency="INR", source="llm"
+                    )
         except Exception as e:
-            print(f"LLM failed: {e}")
+            print(f"LLM error: {e}")
         return None
+
+    async def debug_page(self, page, url: str):
+        try:
+            title = await page.title()
+            print(f"{url.split('/')[-1]} | Title: {title[:40]}")
+        except: pass
 
     async def scrape_single_page(self, page, url: str) -> Optional[ProductData]:
         try:
@@ -136,8 +199,12 @@ class UniversalProductScraper:
             await page.evaluate("window.scrollTo(0, document.body.scrollHeight/2)")
             await asyncio.sleep(random.uniform(1, 3))
 
+            await self.debug_page(page, url)
+
             result = await self.try_common_selectors(page)
-            if result and result.name: return result
+            if result and result.name: 
+                result.url = url
+                return result
 
             html = await page.content()
             schema_result = self.extract_schema(html)
@@ -146,59 +213,84 @@ class UniversalProductScraper:
                 return schema_result
 
             return await self.llm_fallback(html, url)
+
         except Exception as e:
-            print(f"Error {url}: {e}")
+            print(f"Error {url.split('/')[-1]}: {e}")
             return None
 
-    async def extract_product_links(self, category_url: str, max_links: int = 150, max_pages: int = 5) -> List[str]:
+    PRODUCT_PATTERNS = {
+        "amazon": ["/dp/", "/gp/product/", "ref=sr_1_"],
+        "flipkart": ["/p/", "/_/", "?pid="]
+    }
+
+    async def extract_product_links(self, category_url: str, max_links: int = 50, max_pages: int = 2) -> List[str]:
         all_links = set()
+        fingerprint = await self.get_random_fingerprint()
+        
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
-            context = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            #FIXED: Only valid parameters
+            context = await browser.new_context(
+                user_agent=fingerprint["user_agent"],
+                viewport=fingerprint["viewport"]
+            )
             page = await context.new_page()
             await self.apply_stealth(page)
+            
+            is_flipkart = "flipkart" in category_url.lower()
+            patterns = self.PRODUCT_PATTERNS["flipkart"] if is_flipkart else self.PRODUCT_PATTERNS["amazon"]
             
             for page_num in range(1, max_pages + 1):
                 if page_num == 1:
                     current_url = category_url
                 else:
                     parsed = urlparse(category_url)
-                    query = parsed.query + f"&page={page_num}"
+                    query = f"{parsed.query}&page={page_num}" if parsed.query else f"page={page_num}"
                     current_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}?{query}"
                 
-                print(f"📄 Scraping page {page_num}: {current_url}")
+                print(f"Page {page_num}: {current_url}")
                 try:
-                    await page.goto(current_url, wait_until="domcontentloaded", timeout=60000)
-                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-                    await asyncio.sleep(random.uniform(3, 6))
+                    await page.goto(current_url, wait_until="networkidle", timeout=60000)
+                    await self.smart_delay()
+                    
+                    if is_flipkart:
+                        await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                        await asyncio.sleep(2)
                     
                     html = await page.content()
                     soup = BeautifulSoup(html, "html.parser")
-                    product_patterns = ["/dp/", "/gp/product/", "ref=sr_1_"]
                     
+                    found_count = 0
                     for a in soup.find_all("a", href=True):
                         href = a["href"].lower()
-                        if any(pattern in href for pattern in product_patterns):
+                        if any(pattern in href for pattern in patterns):
                             full_url = urljoin(current_url, a["href"])
-                            parsed = urlparse(full_url)
-                            clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-                            if len(all_links) < max_links:
+                            parsed_url = urlparse(full_url)
+                            clean_url = f"{parsed_url.scheme}://{parsed_url.netloc}{parsed_url.path}"
+                            if clean_url not in all_links and len(all_links) < max_links:
                                 all_links.add(clean_url)
+                                found_count += 1
                     
-                    print(f"   → Page {page_num}: {len(all_links)} total links")
+                    print(f"  → +{found_count} links (total: {len(all_links)})")
                     if len(all_links) >= max_links: break
+                        
                 except Exception as e:
-                    print(f"Page {page_num} failed: {e}")
-                    continue
+                    print(f"Page {page_num}: {e}")
+                    
             await browser.close()
         
-        print(f"Total: {len(all_links)} unique product URLs")
+        print(f"Total: {len(all_links)} URLs")
         return list(all_links)
 
     async def worker(self, semaphore: asyncio.Semaphore, urls: List[str]):
+        fingerprint = await self.get_random_fingerprint()
+        
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
-            context = await browser.new_context(user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            browser = await p.chromium.launch(headless=True)
+            context = await browser.new_context(
+                user_agent=fingerprint["user_agent"],
+                viewport=fingerprint["viewport"]
+            )
             
             for url in urls:
                 async with semaphore:
@@ -209,54 +301,57 @@ class UniversalProductScraper:
                     await self.apply_stealth(page)
                     product = await self.scrape_single_page(page, url)
                     await page.close()
+                    await self.smart_delay()
                     
                     if product and product.name:
                         self.results.append(product)
                         print(f"{product.source}: {product.name[:50]}... | ₹{product.numeric_price or 'N/A'}")
                     else:
-                        print(f"{url.split('/')[-1]}")
+                        print(f"No product: {url.split('/')[-1]}")
+
             await browser.close()
 
-    async def scrape_category(self, category_url: str, max_links: int = 150, max_pages: int = 5, max_concurrency: int = 3):
-        print(f"Scraping category: {category_url}")
+    async def scrape_category(self, category_url: str, max_links: int = 50, max_pages: int = 2, max_concurrency: int = 2):
+        print(f"Scraping: {category_url}")
         product_urls = await self.extract_product_links(category_url, max_links, max_pages)
-        if not product_urls:
-            print("No product URLs found")
-            return
+        if not product_urls: return
 
         semaphore = asyncio.Semaphore(max_concurrency)
         chunk_size = max_concurrency * 2
         
         for i in range(0, len(product_urls), chunk_size):
             chunk = product_urls[i:i+chunk_size]
-            await self.worker(semaphore, chunk)
-            await asyncio.sleep(random.uniform(2, 5))
+            tasks = [self.worker(semaphore, [url]) for url in chunk]
+            await asyncio.gather(*tasks)
 
         await self.save_results()
-        print(f"\nComplete! Saved {len(self.results)} products")
 
     async def save_results(self):
-        if not self.results: return
+        if not self.results: 
+            print("No results")
+            return
+            
         df = pd.DataFrame([{
             "url": r.url, "name": r.name, "price_text": r.price,
             "price_numeric": r.numeric_price, "currency": r.currency, "source": r.source
-        } for r in self.results])
+        } for r in self.results]).sort_values("price_numeric")
+        
         filename = f"products_{pd.Timestamp.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
         df.to_excel(filename, index=False)
-        print(f"Saved to {filename}")
+        print(f"Saved {len(self.results)} products to {filename}")
 
 async def main():
-    api_key = "API_KEY"
-    if not api_key or api_key == "api_key ":
-        print("Set GROQ_API_KEY environment variable")
+    api_key = os.getenv('API_KEY')
+    if not api_key:
+        print("Set: export GROQ_API_KEY=your_key")
         return
     
     scraper = UniversalProductScraper(api_key)
-    category_url = input("Enter category URL: ").strip()
+    category_url = input("Category URL (Enter=Amazon TVs): ").strip()
     if not category_url:
-        category_url = "https://www.amazon.in/s?k=samsung+tv"
+        category_url = "https://www.amazon.in/s?bbn=81107433031&rh=n%3A81107433031%2Cp_85%3A10440599031"
     
-    await scraper.scrape_category(category_url, max_links=150, max_pages=5, max_concurrency=3)
+    await scraper.scrape_category(category_url)
 
 if __name__ == "__main__":
     asyncio.run(main())
